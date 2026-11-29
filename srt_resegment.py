@@ -23,6 +23,8 @@ SRT 字幕整理工具（繁體中文為主，可混英文）
 from __future__ import annotations
 
 import argparse
+import csv
+import hashlib
 import math
 import os
 import re
@@ -511,24 +513,105 @@ def replacement_words(rules: list[Rule]) -> list[str]:
     return [r.repl.replace("\\\\", "\\") for r in rules if not r.src.startswith("re:")]
 
 
+# --------------------------------------------------------------------------
+# 逐條確認：每一項自動修改都有固定 ID，可以個別略過
+# --------------------------------------------------------------------------
+KINDS = ["取代", "重新斷句", "合併", "跨字幕取代", "切分", "時間軸"]
+
+
+def change_id(kind: str, idx: str, before: str) -> str:
+    """由「類型 + 原始序號 + 修改前內容」算出固定 ID；重跑時同一項修改的 ID 不變。"""
+    return hashlib.sha1(f"{kind}\x1f{idx}\x1f{before}".encode("utf-8")).hexdigest()[:8]
+
+
+@dataclass
+class Item:
+    id: str
+    kind: str
+    idx: str        # 原始序號，如 "12" 或 "12/13"
+    time: str       # 字幕開始時間，方便對照影片
+    before: str
+    after: str
+    accepted: bool
+
+
+class Review:
+    """收集所有提出的修改；ID 在 rejected 裡的修改不套用。"""
+
+    def __init__(self, rejected=()):
+        self.rejected = set(rejected)
+        self.items: list[Item] = []
+
+    def propose(self, kind: str, idx: str, time_ms: int, before: str, after: str) -> bool:
+        cid = change_id(kind, idx, before)
+        ok = cid not in self.rejected
+        self.items.append(Item(cid, kind, idx, fmt_time(time_ms), before, after, ok))
+        return ok
+
+    def of(self, *kinds) -> list[Item]:
+        return [it for it in self.items if it.kind in kinds]
+
+
+def write_review_csv(items: list[Item], path: str):
+    """修改清單存成 CSV（可用 Excel 開啟），「採用」欄改成 N 即略過該項。"""
+    with open(path, "w", encoding="utf-8-sig", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["採用", "ID", "類型", "序號", "時間", "修改前", "修改後"])
+        for it in items:
+            w.writerow(["Y" if it.accepted else "N", it.id, it.kind, it.idx, it.time,
+                        it.before, it.after])
+
+
+def load_decisions(path: str) -> set[str]:
+    """
+    讀取要略過的修改 ID：
+      - write_review_csv 產生的 CSV：「採用」欄為 N / 否 / X / 0 的列
+      - 或純文字，每行一個 ID
+    """
+    rejected: set[str] = set()
+    with open(path, encoding="utf-8-sig", newline="") as f:
+        text = f.read()
+    rows = list(csv.reader(text.splitlines()))
+    for row in rows:
+        cells = [c.strip() for c in row]
+        if not cells or not cells[0] or cells[0].startswith("#"):
+            continue
+        if len(cells) >= 2 and re.fullmatch(r"[0-9a-f]{8}", cells[1]):
+            if cells[0].upper() in ("N", "NO", "X", "0", "否", "不採用", "略過"):
+                rejected.add(cells[1])
+        elif re.fullmatch(r"[0-9a-f]{8}", cells[0]):
+            rejected.add(cells[0])
+    return rejected
+
+
 def can_join(A: Cue, B: Cue) -> bool:
     """兩條字幕可以互相搬移文字：格式標籤相同，且時間順序正常。"""
     return (A.prefix, A.suffix) == (B.prefix, B.suffix) and \
         A.start <= A.end and B.start <= B.end and A.start <= B.start
 
 
-def apply_replacements(cues: list[Cue], rules: list[Rule]) -> list[tuple]:
+def apply_replacements(cues: list[Cue], rules: list[Rule], review: Review | None = None) -> list[tuple]:
     """
     先在原始文字行上逐行取代（保留換行與標籤，字幕維持原排版），
     再檢查跨行的錯字（「移」換行「運」），有的話改在合併後的內文上取代。
     """
+    review = review or Review()
     log = []
     for i, c in enumerate(cues):
         before = c.text
+        counts = [r.count for r in rules]
+
+        def accept(after: str) -> bool:
+            if review.propose("取代", idx_str(c), c.start, before, after):
+                return True
+            for r, n in zip(rules, counts):     # 略過時不計入次數
+                r.count = n
+            return False
+
         if c.modified and not c.locked:
             # 內文已被其他步驟改過、與原始行不同 → 直接在內文上取代
             t = apply_rules(c.text, rules)
-            if t != c.text:
+            if t != c.text and accept(t):
                 log.append((c.orig_index, before, t))
                 c.text = t
             continue
@@ -550,16 +633,20 @@ def apply_replacements(cues: list[Cue], rules: list[Rule]) -> list[tuple]:
                 if t != nc.text:
                     nc.text, nc.modified = t, True
         if nc is not c or nc.text != before:
-            log.append((c.orig_index, before, nc.text))
-            cues[i] = nc
+            shown = nc.text if nc.text != before else "\n".join(nc.lines)
+            if accept(shown):
+                log.append((c.orig_index, before, nc.text))
+                cues[i] = nc
     return log
 
 
-def apply_replacements_across(cues: list[Cue], rules: list[Rule], max_gap: float = 1.5) -> list[tuple]:
+def apply_replacements_across(cues: list[Cue], rules: list[Rule], max_gap: float = 1.5,
+                              review: Review | None = None) -> list[tuple]:
     """
     取代被切在兩條字幕之間的錯字（「移」|「運生殖中心」→「宜蘊」|「生殖中心」）。
     取代後的詞整個放到原本佔比較多的那一邊，交界時間依字數比例調整。
     """
+    review = review or Review()
     log = []
     for i in range(len(cues) - 1):
         A, B = cues[i], cues[i + 1]
@@ -583,24 +670,25 @@ def apply_replacements_across(cues: list[Cue], rules: list[Rule], max_gap: float
                 na, nb = M[:m.start()] + new, M[m.end():].lstrip()
                 moved = M[bpos:m.end()].strip()
                 per = (B.end - B.start) / timing_len(b0)
-                t = int(B.start + timing_len(moved) * per) if nb else B.end
-                if nb:
-                    A.end = max(A.end, min(t, B.end - 1))
-                    B.start = A.end
+                t = int(B.start + timing_len(moved) * per)
+                a_end = max(A.end, min(t, B.end - 1))
+                b_start = a_end
             else:                                          # 詞大部分在 B
                 na, nb = M[:m.start()].rstrip(), new + M[m.end():]
                 moved = M[m.start():bpos].strip()
                 per = (A.end - A.start) / timing_len(a)
-                if na:
-                    B.start = min(B.start, max(int(A.end - timing_len(moved) * per), A.start + 1))
-                    A.end = B.start
+                b_start = min(B.start, max(int(A.end - timing_len(moved) * per), A.start + 1))
+                a_end = b_start
             if not na or not nb:
                 continue      # 整條都會被搬空的少見情況，不處理
+            idx = f"{idx_str(A)}/{idx_str(B)}"
+            if not review.propose("跨字幕取代", idx, A.start, f"{a}|{b0}", f"{na}|{nb}"):
+                continue
             r.count += 1
             log.append((A.orig_index + B.orig_index, f"{a}|{b0}", f"{na}|{nb}"))
             A.text, B.text = na, nb
+            A.end, B.start = a_end, b_start
             A.modified = B.modified = True
-            break
     return log
 
 
@@ -726,7 +814,8 @@ class Resegmenter:
             return None
         return M[:best_c].rstrip(), M[best_c:].lstrip()
 
-    def run(self, cues: list[Cue]) -> tuple[list[Cue], list[Change]]:
+    def run(self, cues: list[Cue], review: Review | None = None) -> tuple[list[Cue], list[Change]]:
+        review = review or Review()
         cues = [c.copy() for c in cues]
         changes: list[Change] = []
         i = 0
@@ -737,6 +826,11 @@ class Resegmenter:
                 i += 1
                 continue
             before = (A.text, B.text)
+            kind = "合併" if res == "MERGE" else "重新斷句"
+            after = join_text(A.text, B.text) if res == "MERGE" else "|".join(res)
+            if not review.propose(kind, f"{idx_str(A)}/{idx_str(B)}", A.start, "|".join(before), after):
+                i += 1
+                continue
             if res == "MERGE":
                 merged = A.copy()
                 merged.end, merged.text, merged.modified = B.end, join_text(A.text, B.text), True
@@ -809,7 +903,8 @@ class Resegmenter:
                 best_c, best_cost = c, cost
         return best_c
 
-    def split_long(self, cues: list[Cue]) -> tuple[list[Cue], list[Change]]:
+    def split_long(self, cues: list[Cue], review: Review | None = None) -> tuple[list[Cue], list[Change]]:
+        review = review or Review()
         p = self.p
         if p.split_chars <= 0:
             return cues, []
@@ -827,6 +922,9 @@ class Resegmenter:
                 out.append(c)
                 continue
             lt, rt = c.text[:k].rstrip(), c.text[k:].lstrip()
+            if not review.propose("切分", idx_str(c), c.start, c.text, f"{lt}|{rt}"):
+                out.append(c)
+                continue
             t = c.start + (c.end - c.start) * timing_len(lt) / timing_len(c.text)
             a, b = c.copy(), c.copy()
             a.end = b.start = int(round(t))
@@ -882,20 +980,24 @@ def check_timing(cues: list[Cue], tp: TimingParams) -> list[tuple]:
     return warns
 
 
-def fix_timing(cues: list[Cue], tp: TimingParams) -> list[tuple]:
+def fix_timing(cues: list[Cue], tp: TimingParams, review: Review | None = None) -> list[tuple]:
     """
     修正時間軸，回傳修改紀錄：
       - 重疊：前一條的結束時間截到下一條開始
       - 過快/過短：把連續有問題的字幕視為一組，往前後的空白時間延伸，
         再依字數比例重新分配（推估值，建議人工確認）
     """
+    review = review or Review()
     log = []
     n = len(cues)
     for i in range(n - 1):
         a, b = cues[i], cues[i + 1]
         if b.start < a.end and a.start < b.start:
-            log.append((idx_str(a), "重疊", f"{fmt_time(a.end)} → {fmt_time(b.start)}"))
-            a.end = b.start
+            before = f"重疊：{fmt_time(a.start)} → {fmt_time(a.end)}（下一條 {fmt_time(b.start)} 開始）"
+            after = f"{fmt_time(a.start)} → {fmt_time(b.start)}"
+            if review.propose("時間軸", idx_str(a), a.start, before, after):
+                log.append((idx_str(a), "重疊", f"{fmt_time(a.end)} → {fmt_time(b.start)}"))
+                a.end = b.start
 
     def bad(c: Cue) -> bool:
         d = (c.end - c.start) / 1000.0
@@ -921,7 +1023,12 @@ def fix_timing(cues: list[Cue], tp: TimingParams) -> list[tuple]:
             we = min(hi, ws + need)
         if we - ws < need:
             ws = max(lo, we - need)
-        if we - ws > (group[-1].end - group[0].start) + 1:
+        span0 = f"{fmt_time(group[0].start)} → {fmt_time(group[-1].end)}"
+        if we - ws > (group[-1].end - group[0].start) + 1 and review.propose(
+                "時間軸", idx_str(group[0]) + (f"~{idx_str(group[-1])}" if len(group) > 1 else ""),
+                group[0].start, f"{len(group)} 條：{span0}（" + "／".join(c.text[:12] for c in group[:3])
+                + ("…" if len(group) > 3 else "") + "）",
+                f"{fmt_time(int(ws))} → {fmt_time(int(we))}"):
             weights = [max(timing_len(c.text), tp.min_dur * tp.target_cps) for c in group]
             tot = sum(weights)
             t = ws
@@ -1134,12 +1241,25 @@ def write_homophones(groups, path: str):
 # --------------------------------------------------------------------------
 # CLI
 # --------------------------------------------------------------------------
-def main(argv=None):
+@dataclass
+class Result:
+    report: str
+    items: list            # list[Item]：所有提出的修改（含已略過）
+    cues: list             # 處理後的字幕
+    out_path: str | None   # 實際輸出的檔案（預覽時為 None）
+
+
+def main(argv=None, rejected=None) -> Result:
+    """命令列入口；GUI 也直接呼叫，rejected 為要略過的修改 ID。"""
     ap = argparse.ArgumentParser(description="整理 AI 產生的 SRT 字幕：取代錯字、修正斷句、切分長句、檢查時間軸")
     ap.add_argument("input", help="輸入 SRT 檔")
     ap.add_argument("-o", "--output", help="輸出 SRT 檔（預設 <輸入>.fixed.srt）")
     ap.add_argument("--report", help="把修改清單寫到此檔")
     ap.add_argument("--dry-run", action="store_true", help="只顯示修改，不寫檔")
+    ap.add_argument("--review-csv", metavar="FILE",
+                    help="把所有修改存成 CSV（Excel 可開），「採用」欄改成 N 後用 --decisions 帶回")
+    ap.add_argument("--decisions", action="append", default=[], metavar="FILE",
+                    help="要略過的修改：--review-csv 產生並編輯過的 CSV，或每行一個 ID 的文字檔")
     ap.add_argument("--encoding", help="輸入檔編碼（預設自動判斷 UTF-8/UTF-16/Big5）")
     ap.add_argument("--out-encoding", default="auto",
                     help="輸出編碼：auto（UTF-8，輸入有 BOM 就保留）、utf-8、utf-8-sig（含 BOM）、big5…")
@@ -1209,44 +1329,56 @@ def main(argv=None):
         out_lines.append("不處理斷句的字幕：" + "、".join(
             f"{ {'dialogue': '對話行', 'tags': '句中有標籤'}.get(k, k)} {v} 條" for k, v in locked.items()))
 
-    # D. 取代
-    rep_log = apply_replacements(cues, rules) if rules else []
-    if rules:
-        out_lines.append(f"\n=== 取代（{len(rep_log)} 條字幕）===")
-        for r in rules:
-            if r.count:
-                out_lines.append(f"  {r.src} => {r.repl.replace(chr(92)*2, chr(92))}：{r.count} 次")
-        for idx, b, af in rep_log:
-            out_lines.append(f"  #{','.join(map(str, idx))}  「{b}」→「{af}」")
+    rejected = set(rejected or ())
+    for path in a.decisions:
+        rejected |= load_decisions(path)
+    review = Review(rejected)
+    if rejected:
+        out_lines.append(f"略過指定的修改：{len(rejected)} 項")
 
-    # A + 斷句修正
+    # D. 取代（單條字幕內）
+    rep_log = apply_replacements(cues, rules, review) if rules else []
+    # A. 斷句修正
     rs = Resegmenter(seg, p)
-    changes: list[Change] = []
     if not a.no_resegment:
-        cues, changes = rs.run(cues)
-    out_lines.append(f"\n=== 斷句修正（{len(changes)} 處）===")
-    for ch in changes:
-        ids = "#" + ",".join(map(str, ch.idx_a)) + " / #" + ",".join(map(str, ch.idx_b))
-        out_lines.append(f"[{ch.reason}] {ids}\n    原：「" + "」|「".join(ch.before)
-                         + "」\n    新：「" + "」|「".join(ch.after) + "」")
-
+        cues, _ = rs.run(cues, review)
     # 跨字幕的錯字（斷句修正後再檢查一次交界）
-    cross_log = apply_replacements_across(cues, rules, p.max_gap) if rules else []
-    if cross_log:
-        out_lines.append(f"\n=== 跨字幕取代（{len(cross_log)} 處）===")
-        for idx, b, af in cross_log:
-            out_lines.append(f"  #{','.join(map(str, idx))}  「{b}」→「{af}」")
-
+    cross_log = apply_replacements_across(cues, rules, p.max_gap, review) if rules else []
     # C. 長字幕切分
-    cues, splits = rs.split_long(cues)
-    if p.split_chars > 0:
-        out_lines.append(f"\n=== 切分長句（>{p.split_chars:g} 字，{len(splits)} 處）===")
-        for ch in splits:
-            out_lines.append(f"[切分] #{','.join(map(str, ch.idx_a))}  「{ch.before[0]}」\n"
-                             f"    →「" + "」|「".join(ch.after) + "」")
-
+    cues, _ = rs.split_long(cues, review)
     # B. 時間軸
     warns = check_timing(cues, tp)
+    remain = None
+    if a.fix_timing:
+        fix_timing(cues, tp, review)
+        remain = check_timing(cues, tp)
+
+    # ---------------- 報告 ----------------
+    def section(title: str, kinds, extra=()):
+        items = review.of(*kinds)
+        n_ok = sum(it.accepted for it in items)
+        n_no = len(items) - n_ok
+        out_lines.append(f"\n=== {title}（{n_ok} 處" + (f"，略過 {n_no} 處" if n_no else "") + "）===")
+        out_lines.extend(extra)
+        for it in items:
+            tag = it.kind + ("・已略過" if not it.accepted else "")
+            out_lines.append(f"[{tag}] #{it.idx}  {it.time}  ({it.id})")
+            if it.kind == "時間軸":
+                out_lines.append(f"    原：{it.before}\n    新：{it.after}")
+            else:
+                out_lines.append("    原：「" + it.before.replace("|", "」|「").replace("\n", "⏎") + "」")
+                out_lines.append("    新：「" + it.after.replace("|", "」|「").replace("\n", "⏎") + "」")
+
+    if rules:
+        counts = [f"  {r.src} => {r.repl.replace(chr(92) * 2, chr(92))}：{r.count} 次"
+                  for r in rules if r.count]
+        section("取代", ["取代"], counts)
+    section("斷句修正", ["重新斷句", "合併"])
+    if rules:
+        section("跨字幕取代", ["跨字幕取代"])
+    if p.split_chars > 0:
+        section(f"切分長句（>{p.split_chars:g} 字）", ["切分"])
+
     kinds = Counter(w[2] for w in warns)
     out_lines.append(f"\n=== 時間軸檢查（{len(warns)} 筆："
                      + ("、".join(f"{k} {v}" for k, v in kinds.items()) or "無") + "）===")
@@ -1255,12 +1387,7 @@ def main(argv=None):
     if len(warns) > a.timing_warnings:
         out_lines.append(f"  …其餘 {len(warns) - a.timing_warnings} 筆省略（--timing-warnings 調整）")
     if a.fix_timing:
-        tlog = fix_timing(cues, tp)
-        out_lines.append(f"\n=== 時間軸修正（{len(tlog)} 處，時間為依字數推估）===")
-        for idx, kind, detail in tlog:
-            out_lines.append(f"  #{idx} [{kind}] {detail}")
-        remain = check_timing(cues, tp)
-        out_lines.append(f"  修正後仍有 {len(remain)} 筆警告")
+        section("時間軸修正（時間為依字數推估）", ["時間軸"], [f"  修正後仍有 {len(remain)} 筆警告"])
 
     # 同音詞
     if a.homophones:
@@ -1277,16 +1404,23 @@ def main(argv=None):
             f.write("# 建議加入詞典的詞（自動產生，請人工挑選）\n"
                     "# 確認是正確的詞就保留，錯的整行刪掉，再用 --dict 這個檔案重跑。\n"
                     "# 格式：詞 詞頻   # 出現次數 | 目前被切成\n")
-            for w, k, s, t in terms:
+            for w, k, s_, t in terms:
                 f.write(f"{w} 2000   # {k} 次 | {t}\n")
         out_lines.append(f"\n=== 建議詞：{len(terms)} 個，已寫入 {a.suggest_terms} ===")
         out_lines.append("  " + "、".join(w for w, *_ in terms[:30]))
 
+    if a.review_csv:
+        write_review_csv(review.items, a.review_csv)
+        out_lines.append(f"\n修改清單已存成 {a.review_csv}（「採用」欄改成 N 後用 --decisions 帶回）")
+
     n_empty = count_empty(cues, a.max_line, seg)
     if n_empty:
         out_lines.append(f"\n輸出時略過 {n_empty} 條空白字幕（取代後沒有文字）。")
-    out_lines.append(f"\n共 {n_in} 條字幕；取代 {len(rep_log) + len(cross_log)} 條、斷句修正 {len(changes)} 處、"
-                     f"切分 {len(splits)} 處；輸出 {len(cues) - n_empty} 條。")
+    n = lambda *k: sum(it.accepted for it in review.of(*k))
+    n_skip = sum(not it.accepted for it in review.items)
+    out_lines.append(f"\n共 {n_in} 條字幕；取代 {n('取代', '跨字幕取代')} 條、斷句修正 {n('重新斷句', '合併')} 處、"
+                     f"切分 {n('切分')} 處" + (f"、略過 {n_skip} 項" if n_skip else "")
+                     + f"；輸出 {len(cues) - n_empty} 條。")
     report = "\n".join(out_lines)
     print(report)
 
@@ -1304,6 +1438,7 @@ def main(argv=None):
         with open(out, "w", encoding=out_enc) as f:
             f.write(data)
         print(f"已輸出：{out}")
+    return Result(report, review.items, cues, out_path)
 
 
 if __name__ == "__main__":

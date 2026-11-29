@@ -60,7 +60,7 @@ class FileList(ttk.Frame):
         super().__init__(master)
         ttk.Label(self, text=title).grid(row=0, column=0, sticky="w")
         ttk.Label(self, text=hint, foreground="#777").grid(row=0, column=1, columnspan=3, sticky="w", padx=6)
-        self.lb = tk.Listbox(self, height=3, activestyle="none", exportselection=False)
+        self.lb = tk.Listbox(self, height=2, activestyle="none", exportselection=False)
         self.lb.grid(row=1, column=0, columnspan=4, sticky="nsew", pady=(2, 2))
         self.lb.bind("<Double-Button-1>", lambda e: self.open_selected())
         ttk.Button(self, text="新增…", width=7, command=self.add).grid(row=2, column=0, sticky="w")
@@ -99,12 +99,16 @@ class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("SRT 字幕整理工具")
-        self.geometry("880x760")
-        self.minsize(760, 640)
+        self.geometry("980x900")
+        self.minsize(820, 720)
         self.busy = False
+        self.items: list = []            # 最近一次預覽/執行提出的修改
+        self.rejected: set[str] = set()  # 使用者取消勾選的修改 ID
         self.results: queue.Queue = queue.Queue()   # 背景執行緒 → 主執行緒
+        self._dirty = False
         self._build()
         self._load_settings()
+        self.v_in.trace_add("write", self._input_changed)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
     # ------------------------------------------------------------------ UI
@@ -121,6 +125,7 @@ class App(tk.Tk):
         # --- 檔案 ---
         f = ttk.LabelFrame(root, text="1. 字幕檔", padding=8)
         f.grid(row=0, column=0, sticky="ew")
+        self._cfg = [f]
         f.columnconfigure(1, weight=1)
         self.v_in = tk.StringVar()
         self.v_out = tk.StringVar()
@@ -142,6 +147,7 @@ class App(tk.Tk):
         # --- 詞典與取代 ---
         f = ttk.LabelFrame(root, text="2. 詞典與取代表（可省略）", padding=8)
         f.grid(row=1, column=0, sticky="ew", pady=(8, 0))
+        self._cfg.append(f)
         f.columnconfigure(0, weight=1)
         f.columnconfigure(1, weight=1)
         self.dicts = FileList(f, "自訂詞典", "人名、術語，每行「詞 詞頻」")
@@ -161,6 +167,7 @@ class App(tk.Tk):
         # --- 選項 ---
         f = ttk.LabelFrame(root, text="3. 處理選項", padding=8)
         f.grid(row=2, column=0, sticky="ew", pady=(8, 0))
+        self._cfg.append(f)
         self.v_reseg = tk.BooleanVar(value=True)
         self.v_merge = tk.BooleanVar(value=True)
         self.v_split = tk.BooleanVar(value=False)
@@ -199,11 +206,16 @@ class App(tk.Tk):
         ttk.Button(f, text="儲存報告…", command=self.save_report).pack(side="left", padx=8)
         self.progress = ttk.Progressbar(f, mode="indeterminate", length=140)
         self.progress.pack(side="right")
+        self.btn_fold = ttk.Button(f, text="▲ 收合設定", command=self.toggle_settings)
+        self.btn_fold.pack(side="right", padx=8)
 
-        # --- 報告 ---
-        f = ttk.LabelFrame(root, text="結果", padding=4)
-        f.grid(row=4, column=0, sticky="nsew", pady=(8, 0))
+        # --- 結果：逐條確認 / 完整報告 ---
+        self.nb = ttk.Notebook(root)
+        self.nb.grid(row=4, column=0, sticky="nsew", pady=(8, 0))
         root.rowconfigure(4, weight=1)
+        self._build_review(self.nb)
+        f = ttk.Frame(self.nb, padding=4)
+        self.nb.add(f, text="完整報告")
         self.txt = ScrolledText(f, wrap="word", height=14, font=("TkFixedFont", 10))
         self.txt.pack(fill="both", expand=True)
         self.txt.tag_configure("head", foreground="#0b5cad", font=("TkFixedFont", 10, "bold"))
@@ -212,6 +224,168 @@ class App(tk.Tk):
         self.txt.tag_configure("err", foreground="#c00")
         self.v_status = tk.StringVar(value="選擇字幕檔後，按「預覽修改」查看會改哪些地方。")
         ttk.Label(root, textvariable=self.v_status, foreground="#555").grid(row=5, column=0, sticky="w", pady=(4, 0))
+
+    def toggle_settings(self, show: bool | None = None):
+        """收合／展開上方的設定區，讓逐條確認清單有更多空間。"""
+        hidden = not self._cfg[0].winfo_ismapped()
+        show = hidden if show is None else show
+        for f in self._cfg:
+            f.grid() if show else f.grid_remove()
+        self.btn_fold.configure(text="▲ 收合設定" if show else "▼ 展開設定")
+
+    def _build_review(self, nb):
+        f = ttk.Frame(nb, padding=4)
+        nb.add(f, text="逐條確認")
+        f.columnconfigure(0, weight=1)
+        f.rowconfigure(1, weight=1)
+
+        bar = ttk.Frame(f)
+        bar.grid(row=0, column=0, sticky="ew")
+        ttk.Label(bar, text="顯示").pack(side="left")
+        self.v_filter = tk.StringVar(value="全部")
+        cb = ttk.Combobox(bar, textvariable=self.v_filter, width=10, state="readonly",
+                          values=["全部", "取代", "重新斷句", "合併", "跨字幕取代", "切分", "時間軸", "只看已略過"])
+        cb.pack(side="left", padx=(4, 10))
+        cb.bind("<<ComboboxSelected>>", lambda e: self.fill_tree())
+        ttk.Button(bar, text="全部採用", command=lambda: self.set_all(True)).pack(side="left")
+        ttk.Button(bar, text="全部略過", command=lambda: self.set_all(False)).pack(side="left", padx=4)
+        ttk.Button(bar, text="重新預覽", command=lambda: self.run(dry=True)).pack(side="left", padx=(10, 0))
+        ttk.Button(bar, text="匯入決定…", command=self.import_decisions).pack(side="right")
+        ttk.Button(bar, text="匯出清單…", command=self.export_review).pack(side="right", padx=4)
+
+        cols = ("ok", "kind", "idx", "time", "before", "after")
+        tv = ttk.Treeview(f, columns=cols, show="headings", selectmode="browse")
+        for c, t, w, st in (("ok", "採用", 46, False), ("kind", "類型", 80, False), ("idx", "序號", 82, False),
+                            ("time", "時間", 104, False), ("before", "修改前", 300, True), ("after", "修改後", 300, True)):
+            tv.heading(c, text=t)
+            tv.column(c, width=w, stretch=st, anchor="center" if c in ("ok", "kind", "idx") else "w")
+        tv.tag_configure("rej", foreground="#999")
+        vs = ttk.Scrollbar(f, orient="vertical", command=tv.yview)
+        tv.configure(yscrollcommand=vs.set)
+        tv.grid(row=1, column=0, sticky="nsew", pady=(4, 0))
+        vs.grid(row=1, column=1, sticky="ns", pady=(4, 0))
+        tv.bind("<Button-1>", self._tree_click)
+        tv.bind("<Double-Button-1>", lambda e: self.toggle_selected())
+        tv.bind("<space>", lambda e: (self.toggle_selected(), "break")[1])
+        tv.bind("<<TreeviewSelect>>", lambda e: self.show_detail())
+        self.tree = tv
+
+        self.detail = tk.Text(f, height=4, wrap="word", font=("TkDefaultFont", 10), relief="flat",
+                              background=self.cget("background"))
+        self.detail.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(4, 0))
+        self.detail.tag_configure("old", foreground="#a33")
+        self.detail.tag_configure("new", foreground="#287a28")
+        self.v_review = tk.StringVar(value="預覽後，所有修改會列在這裡。點「採用」欄或按空白鍵可取消／恢復該項。")
+        ttk.Label(f, textvariable=self.v_review, foreground="#555").grid(row=3, column=0, columnspan=2, sticky="w")
+
+    # ------------------------------------------------------------ 逐條確認
+    def _shown(self, it) -> str:
+        return it.replace("\n", "⏎").replace("|", " ｜ ")
+
+    def fill_tree(self):
+        tv = self.tree
+        tv.delete(*tv.get_children())
+        flt = self.v_filter.get()
+        for i, it in enumerate(self.items):
+            if flt == "只看已略過" and it.accepted:
+                continue
+            if flt not in ("全部", "只看已略過") and it.kind != flt:
+                continue
+            tv.insert("", "end", iid=str(i), values=self._row(it), tags=() if it.accepted else ("rej",))
+        self.update_review_status()
+
+    def _row(self, it):
+        return ("✔" if it.accepted else "✘", it.kind, it.idx, it.time,
+                self._shown(it.before), self._shown(it.after))
+
+    def update_review_status(self):
+        if not self.items:
+            return
+        n_no = sum(not it.accepted for it in self.items)
+        msg = f"共 {len(self.items)} 項修改，採用 {len(self.items) - n_no} 項、略過 {n_no} 項。"
+        if self._dirty:
+            msg += "　已變更勾選：按「重新預覽」可看後續受影響的修改，或直接「執行並輸出」。"
+        self.v_review.set(msg)
+
+    def _set_item(self, i: int, ok: bool):
+        it = self.items[i]
+        if it.accepted == ok:
+            return
+        it.accepted = ok
+        (self.rejected.discard if ok else self.rejected.add)(it.id)
+        self._dirty = True
+        if self.tree.exists(str(i)):
+            self.tree.item(str(i), values=self._row(it), tags=() if ok else ("rej",))
+
+    def _tree_click(self, e):
+        if self.tree.identify_region(e.x, e.y) == "cell" and self.tree.identify_column(e.x) == "#1":
+            row = self.tree.identify_row(e.y)
+            if row:
+                self._set_item(int(row), not self.items[int(row)].accepted)
+                self.update_review_status()
+                self.show_detail(int(row))
+
+    def toggle_selected(self):
+        sel = self.tree.selection()
+        if sel:
+            i = int(sel[0])
+            self._set_item(i, not self.items[i].accepted)
+            self.update_review_status()
+            self.show_detail(i)
+
+    def set_all(self, ok: bool):
+        for row in self.tree.get_children():      # 只套用到目前顯示的項目
+            self._set_item(int(row), ok)
+        self.update_review_status()
+
+    def show_detail(self, i: int | None = None):
+        if i is None:
+            sel = self.tree.selection()
+            if not sel:
+                return
+            i = int(sel[0])
+        it = self.items[i]
+        d = self.detail
+        d.configure(state="normal")
+        d.delete("1.0", "end")
+        d.insert("end", f"{it.kind}　#{it.idx}　{it.time}　ID {it.id}　"
+                        f"{'採用' if it.accepted else '略過'}\n")
+        d.insert("end", "原：" + it.before.replace("|", " ｜ ") + "\n", "old")
+        d.insert("end", "新：" + it.after.replace("|", " ｜ "), "new")
+        d.configure(state="disabled")
+
+    def export_review(self):
+        if not self.items:
+            messagebox.showinfo("匯出清單", "請先按「預覽修改」。")
+            return
+        import srt_resegment as S
+        base = os.path.splitext(self.v_in.get().strip())[0]
+        p = filedialog.asksaveasfilename(defaultextension=".csv", filetypes=[("CSV", "*.csv")],
+                                         initialfile=os.path.basename(base) + ".review.csv",
+                                         initialdir=os.path.dirname(base) or None)
+        if p:
+            S.write_review_csv(self.items, p)
+            self.v_status.set(f"已匯出修改清單：{p}（可用 Excel 編輯「採用」欄，再匯入）")
+
+    def import_decisions(self):
+        p = filedialog.askopenfilename(filetypes=[("CSV / 文字檔", "*.csv *.txt"), ("所有檔案", "*.*")])
+        if not p:
+            return
+        import srt_resegment as S
+        rej = S.load_decisions(p)
+        # 匯入的檔案以它為準：檔案裡標 Y 的恢復採用、N 的略過
+        for i, it in enumerate(self.items):
+            self._set_item(i, it.id not in rej)
+        self.rejected |= rej
+        self.fill_tree()
+        self.v_status.set(f"已匯入 {len(rej)} 項略過的修改：{p}")
+
+    def _input_changed(self, *_):
+        # 換了字幕檔，先前的勾選不再適用
+        self.items, self.rejected, self._dirty = [], set(), False
+        if hasattr(self, "tree"):
+            self.tree.delete(*self.tree.get_children())
+            self.v_review.set("預覽後，所有修改會列在這裡。點「採用」欄或按空白鍵可取消／恢復該項。")
 
     # ------------------------------------------------------------ 檔案選擇
     def pick_input(self):
@@ -290,7 +464,7 @@ class App(tk.Tk):
         return args
 
     # ------------------------------------------------------------ 執行
-    def _start(self, args: list[str], label: str, on_done=None):
+    def _start(self, args: list[str], label: str, on_done=None, review: bool = False):
         if self.busy:
             return
         self.busy = True
@@ -299,14 +473,16 @@ class App(tk.Tk):
         self.progress.start(12)
         self.v_status.set(f"{label}中…（第一次執行要載入詞典，約需數秒）")
         self.txt.delete("1.0", "end")
+        rejected = set(self.rejected)
 
         def work():
             buf = io.StringIO()
             ok = True
+            result = None
             try:
                 import srt_resegment as S
                 with redirect_stdout(buf), redirect_stderr(buf):
-                    S.main(args)
+                    result = S.main(args, rejected=rejected)
             except SystemExit as e:
                 ok = e.code in (None, 0)
                 if isinstance(e.code, str):
@@ -315,25 +491,32 @@ class App(tk.Tk):
                 ok = False
                 buf.write("\n發生錯誤：\n" + traceback.format_exc())
             # tkinter 不是執行緒安全的：結果放進佇列，由主執行緒輪詢取出
-            self.results.put((buf.getvalue(), ok, label, on_done))
+            self.results.put((buf.getvalue(), ok, label, on_done, result if review else None))
 
         threading.Thread(target=work, daemon=True).start()
         self.after(150, self._poll)
 
     def _poll(self):
         try:
-            text, ok, label, on_done = self.results.get_nowait()
+            text, ok, label, on_done, result = self.results.get_nowait()
         except queue.Empty:
             self.after(150, self._poll)
             return
-        self._finish(text, ok, label, on_done)
+        self._finish(text, ok, label, on_done, result)
 
-    def _finish(self, text: str, ok: bool, label: str, on_done):
+    def _finish(self, text: str, ok: bool, label: str, on_done, result=None):
         self.busy = False
         self.progress.stop()
         for b in (self.btn_preview, self.btn_run):
             b.state(["!disabled"])
         self.show_report(text, ok)
+        if ok and result is not None:
+            self.items = list(result.items)
+            self._dirty = False
+            self.fill_tree()
+            self.nb.select(0)
+        elif not ok:
+            self.nb.select(1)
         if ok:
             lines = text.splitlines()
             key = {"找建議詞": "=== 建議詞", "找同音詞": "=== 同音詞"}.get(label, "共 ")
@@ -369,13 +552,16 @@ class App(tk.Tk):
         if not dry and os.path.exists(self.v_out.get().strip()):
             if not messagebox.askyesno("覆蓋檔案", f"輸出檔已存在，要覆蓋嗎？\n{self.v_out.get()}"):
                 return
+        if not dry and self.rejected:
+            self.v_status.set(f"將略過 {len(self.rejected)} 項取消勾選的修改…")
         self._save_settings()
 
         def done():
-            if not dry and messagebox.askyesno("完成", f"已輸出：\n{self.v_out.get()}\n\n要開啟輸出資料夾嗎？"):
+            skip = f"（略過 {sum(not it.accepted for it in self.items)} 項）" if self.rejected else ""
+            if not dry and messagebox.askyesno("完成", f"已輸出{skip}：\n{self.v_out.get()}\n\n要開啟輸出資料夾嗎？"):
                 self.open_out_dir()
 
-        self._start(args, "預覽" if dry else "處理", done)
+        self._start(args, "預覽" if dry else "處理", done, review=True)
 
     def _side_file(self, suffix: str) -> str:
         return os.path.splitext(self.v_in.get().strip())[0] + suffix

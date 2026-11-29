@@ -273,3 +273,62 @@ def test_out_encoding_big5(tmp_path):
     out = tmp_path / "b.srt"
     S.main([str(f), "-o", str(out), "--out-encoding", "big5"])
     assert "台北" in out.read_bytes().decode("big5")
+
+
+# ---- 逐條確認 ----
+def _demo_srt(tmp_path):
+    f = tmp_path / "a.srt"
+    f.write_text(srt((1, 3, "我們明天要去台"), (3, 5, "北看展覽"),
+                     (5, 7, "他說他已經吃飽"), (7, 9, "了所以不用等他")), encoding="utf-8")
+    return f
+
+
+def test_review_items_have_stable_ids(tmp_path):
+    f = _demo_srt(tmp_path)
+    r1 = S.main([str(f), "--dry-run"])
+    r2 = S.main([str(f), "--dry-run"])
+    assert [i.id for i in r1.items] == [i.id for i in r2.items]
+    assert len(r1.items) == 2 and all(i.accepted for i in r1.items)
+
+
+def test_rejected_change_is_skipped(tmp_path):
+    f = _demo_srt(tmp_path)
+    r1 = S.main([str(f), "--dry-run"])
+    skip = r1.items[0].id
+    r2 = S.main([str(f), "--dry-run"], rejected={skip})
+    assert [i.accepted for i in r2.items] == [False, True]
+    assert texts(r2.cues) == ["我們明天要去台", "北看展覽", "他說他已經吃飽了", "所以不用等他"]
+
+
+def test_review_csv_roundtrip(tmp_path):
+    import csv
+    f = _demo_srt(tmp_path)
+    rc = tmp_path / "review.csv"
+    S.main([str(f), "--dry-run", "--review-csv", str(rc)])
+    rows = list(csv.reader(rc.open(encoding="utf-8-sig")))
+    assert rows[0][:2] == ["採用", "ID"] and len(rows) == 3
+    rows[2][0] = "N"                                      # 略過第二項
+    csv.writer((tmp_path / "edit.csv").open("w", encoding="utf-8-sig", newline="")).writerows(rows)
+    out = tmp_path / "out.srt"
+    r = S.main([str(f), "-o", str(out), "--decisions", str(tmp_path / "edit.csv")])
+    assert texts(r.cues)[2:] == ["他說他已經吃飽", "了所以不用等他"]
+    assert "台北" in "".join(texts(r.cues))
+
+
+def test_decisions_plain_id_list(tmp_path):
+    p = tmp_path / "ids.txt"
+    p.write_text("# 要略過的\nabcdef12\n0123abcd\n", encoding="utf-8")
+    assert S.load_decisions(str(p)) == {"abcdef12", "0123abcd"}
+
+
+def test_rejected_replacement_not_counted(tmp_path):
+    rules = _rules(tmp_path, "mosaism => mosaicism\n")
+    cues = S.parse_srt(srt((1, 3, "low mosaism"), (3, 5, "high mosaism")))
+    rv = S.Review()
+    S.apply_replacements([c.copy() for c in cues], rules, rv)
+    skip = rv.items[0].id
+    for r in rules:
+        r.count = 0
+    rv2 = S.Review({skip})
+    S.apply_replacements(cues, rules, rv2)
+    assert texts(cues) == ["low mosaism", "high mosaicism"] and rules[0].count == 1
