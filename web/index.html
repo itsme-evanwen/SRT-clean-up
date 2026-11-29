@@ -1,0 +1,285 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SRT 字幕整理</title>
+<meta name="description" content="修正 AI 語音辨識字幕的斷句、錯字與時間軸。字幕只在你的瀏覽器中處理，不會上傳。">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Sans+TC:wght@400;500;700&display=swap">
+<style>
+/* 版面：左側設定欄、右側結果區；窄螢幕上下堆疊。強調色取自傳統字幕黃。 */
+:root {
+  --bg: #f4f5f7;
+  --panel: #ffffff;
+  --fg: #1d2330;
+  --muted: #5f6878;
+  --line: #d9dde4;
+  --accent: #1f4e8c;
+  --accent-fg: #ffffff;
+  --sub: #f2c230;          /* 字幕黃 */
+  --sub-ink: #3a2c00;
+  --old: #a3352b;
+  --new: #23753a;
+  --rowsel: #e8eef8;
+  --rej: #9aa1ad;
+  --font: "Noto Sans TC", "PingFang TC", "Microsoft JhengHei", system-ui, sans-serif;
+  --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  --r: 8px;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #12151b; --panel: #1b1f27; --fg: #e4e7ec; --muted: #9aa2b1; --line: #2e3440;
+    --accent: #7aa7e6; --accent-fg: #0d1626; --sub: #f2c230; --sub-ink: #2a2000;
+    --old: #f0897f; --new: #7fd193; --rowsel: #243049; --rej: #6b7280; color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #12151b; --panel: #1b1f27; --fg: #e4e7ec; --muted: #9aa2b1; --line: #2e3440;
+  --accent: #7aa7e6; --accent-fg: #0d1626; --sub: #f2c230; --sub-ink: #2a2000;
+  --old: #f0897f; --new: #7fd193; --rowsel: #243049; --rej: #6b7280; color-scheme: dark;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; }
+body { background: var(--bg); color: var(--fg); font: 14px/1.6 var(--font); }
+button, input, select, textarea { font: inherit; color: inherit; }
+h1, h2 { text-wrap: balance; margin: 0; }
+
+header {
+  display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+  padding: 12px max(16px, env(safe-area-inset-left)) 12px max(16px, env(safe-area-inset-right));
+  border-bottom: 1px solid var(--line); background: var(--panel);
+}
+.logo { display: flex; align-items: center; gap: 10px; }
+.logo .mark {
+  font: 700 12px/1 var(--mono); background: var(--sub); color: var(--sub-ink);
+  padding: 5px 7px; border-radius: 4px; letter-spacing: .04em;
+}
+h1 { font-size: 18px; font-weight: 700; }
+.tagline { color: var(--muted); font-size: 13px; }
+.pill { margin-left: auto; font-size: 13px; padding: 3px 10px; border-radius: 99px; border: 1px solid var(--line); color: var(--muted); display: flex; gap: 6px; align-items: center; }
+.pill.ready { color: var(--new); border-color: currentColor; }
+.pill.err { color: var(--old); border-color: currentColor; }
+.dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
+.pill.loading .dot { animation: pulse 1s infinite alternate; }
+@keyframes pulse { to { opacity: .25; } }
+
+main {
+  display: grid; grid-template-columns: minmax(300px, 380px) minmax(0, 1fr); gap: 16px;
+  padding: 16px max(16px, env(safe-area-inset-left)) 24px max(16px, env(safe-area-inset-right));
+  align-items: start;
+}
+@media (max-width: 900px) { main { grid-template-columns: minmax(0, 1fr); } }
+
+.panel { background: var(--panel); border: 1px solid var(--line); border-radius: var(--r); padding: 14px; min-width: 0; }
+.side { display: flex; flex-direction: column; gap: 12px; }
+.panel h2 { font-size: 14px; font-weight: 700; margin-bottom: 8px; display: flex; gap: 8px; align-items: baseline; }
+.panel h2 .n { font: 600 12px/1 var(--mono); color: var(--muted); }
+.hint { color: var(--muted); font-size: 12.5px; margin: 4px 0 0; }
+
+.drop {
+  border: 1.5px dashed var(--line); border-radius: var(--r); padding: 14px; text-align: center;
+  cursor: pointer; transition: border-color .15s, background .15s;
+}
+.drop:hover, .drop.over { border-color: var(--accent); background: var(--rowsel); }
+.drop strong { display: block; word-break: break-all; }
+.drop:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+.tabs { display: flex; gap: 2px; border-bottom: 1px solid var(--line); margin-bottom: 8px; flex-wrap: wrap; }
+.tab { border: 0; background: none; padding: 6px 10px; cursor: pointer; color: var(--muted); border-bottom: 2px solid transparent; margin-bottom: -1px; }
+.tab[aria-selected="true"] { color: var(--fg); border-bottom-color: var(--accent); font-weight: 500; }
+.tab .count { font-size: 12px; color: var(--muted); }
+
+textarea {
+  width: 100%; min-height: 120px; resize: vertical; border: 1px solid var(--line); border-radius: 6px;
+  background: var(--bg); padding: 8px; font: 13px/1.5 var(--mono);
+}
+.row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.row + .row { margin-top: 8px; }
+label.chk { display: flex; gap: 6px; align-items: center; cursor: pointer; }
+.opts { display: grid; gap: 8px; }
+.num { width: 64px; padding: 3px 6px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); font-variant-numeric: tabular-nums; }
+select { padding: 3px 6px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); }
+
+.btn {
+  border: 1px solid var(--line); background: var(--panel); border-radius: 6px; padding: 6px 12px; cursor: pointer;
+}
+.btn:hover:not(:disabled) { border-color: var(--accent); }
+.btn:disabled { opacity: .5; cursor: not-allowed; }
+.btn.primary { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); font-weight: 500; }
+.btn.small { padding: 3px 9px; font-size: 13px; }
+.btn:focus-visible, .tab:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.actions .btn { padding: 9px 10px; }
+
+.results { display: flex; flex-direction: column; gap: 8px; min-height: 420px; }
+.toolbar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.toolbar .spacer { flex: 1; }
+.status { color: var(--muted); font-size: 13px; }
+.tablewrap { overflow: auto; max-height: calc(100vh - 290px); min-height: 260px; border: 1px solid var(--line); border-radius: 6px; }
+table { border-collapse: collapse; width: 100%; font-size: 13px; }
+th, td { padding: 5px 8px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
+th { position: sticky; top: 0; background: var(--panel); z-index: 1; font-weight: 500; color: var(--muted); white-space: nowrap; }
+td.c, th.c { text-align: center; }
+td.t { font: 12px/1.6 var(--mono); font-variant-numeric: tabular-nums; white-space: nowrap; color: var(--muted); }
+td.txt { min-width: 180px; }
+.kind { font-size: 12px; padding: 1px 7px; border-radius: 99px; border: 1px solid var(--line); white-space: nowrap; }
+tr.sel { background: var(--rowsel); }
+tr.rej td { color: var(--rej); }
+tr.rej td.txt { text-decoration: line-through; text-decoration-color: var(--rej); }
+tbody tr { cursor: pointer; }
+.sep { color: var(--accent); font-weight: 700; margin: 0 5px; }
+
+.detail { border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; min-height: 64px; font-size: 13.5px; }
+.detail .meta { color: var(--muted); font-size: 12.5px; }
+.detail .o { color: var(--old); }
+.detail .w { color: var(--new); }
+.empty { color: var(--muted); padding: 32px 16px; text-align: center; }
+.empty p { max-width: 46ch; margin: 6px auto; }
+
+pre.report { margin: 0; white-space: pre-wrap; word-break: break-word; font: 12.5px/1.6 var(--mono); overflow: auto; max-height: calc(100vh - 240px); }
+pre.report .h { color: var(--accent); font-weight: 700; }
+pre.report .o { color: var(--old); }
+pre.report .w { color: var(--new); }
+
+dialog { border: 1px solid var(--line); border-radius: var(--r); background: var(--panel); color: var(--fg); padding: 16px; width: min(640px, calc(100vw - 32px)); }
+dialog::backdrop { background: rgb(0 0 0 / .35); }
+dialog h2 { font-size: 16px; margin-bottom: 6px; }
+dialog textarea { min-height: 300px; }
+
+.busy { position: fixed; inset: auto 16px 16px auto; background: var(--fg); color: var(--bg); padding: 8px 14px; border-radius: 99px; font-size: 13px; box-shadow: 0 4px 16px rgb(0 0 0 / .2); }
+.privacy { font-size: 12.5px; color: var(--muted); }
+@media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
+</style>
+</head>
+<body>
+<header>
+  <div class="logo"><span class="mark" aria-hidden="true">00:01,000</span><h1>SRT 字幕整理</h1></div>
+  <span class="tagline">修正 AI 辨識字幕的斷句、錯字與時間軸</span>
+  <span id="pill" class="pill loading" role="status"><span class="dot"></span><span id="pillText">準備中…</span></span>
+</header>
+
+<main>
+  <div class="side">
+    <section class="panel">
+      <h2><span class="n">1</span>字幕檔</h2>
+      <div id="drop" class="drop" tabindex="0" role="button" aria-label="選擇 SRT 字幕檔">
+        <strong id="fileName">點這裡選擇，或把 SRT 檔拖進來</strong>
+        <span id="fileInfo" class="hint">支援 UTF-8、UTF-16、Big5 編碼</span>
+      </div>
+      <input id="file" type="file" accept=".srt,text/plain" hidden>
+      <p class="privacy">字幕只在你的瀏覽器中處理，不會上傳到任何伺服器。</p>
+    </section>
+
+    <section class="panel">
+      <h2><span class="n">2</span>詞典與取代表 <span class="hint">（可省略，會記在這台電腦的瀏覽器）</span></h2>
+      <div class="tabs" role="tablist">
+        <button class="tab" role="tab" id="tabDict" aria-selected="true" aria-controls="paneDict">自訂詞典 <span class="count" id="cntDict"></span></button>
+        <button class="tab" role="tab" id="tabRepl" aria-selected="false" aria-controls="paneRepl">取代表 <span class="count" id="cntRepl"></span></button>
+      </div>
+      <div id="paneDict" role="tabpanel">
+        <textarea id="dict" spellcheck="false" placeholder="每行一個詞，可加詞頻：&#10;許佩陽 2000&#10;亞斯提&#10;宜蘊醫療"></textarea>
+        <p class="hint">人名、機構、藥名、術語。詞典沒有的詞容易被切錯。</p>
+      </div>
+      <div id="paneRepl" role="tabpanel" hidden>
+        <textarea id="repl" spellcheck="false" placeholder="每行「錯誤 => 正確」：&#10;mosaism => mosaicism&#10;亞斯蒂 => 亞斯提"></textarea>
+        <p class="hint">所有規則同時套用、不會連鎖。# 開頭的行不生效。</p>
+      </div>
+      <div class="row">
+        <button class="btn small" id="loadTxt">從檔案載入…</button>
+        <button class="btn small" id="saveTxt">下載</button>
+        <input id="txtFile" type="file" accept=".txt,text/plain" hidden>
+      </div>
+      <div class="row">
+        <button class="btn small" id="btnTerms" disabled>找建議詞</button>
+        <button class="btn small" id="btnHomo" disabled>找同音詞</button>
+        <label class="chk"><input type="checkbox" id="optFuzzy" checked> 含近音</label>
+      </div>
+      <div class="row">
+        <label class="chk"><input type="checkbox" id="optBuiltin" checked> 內建台灣用詞詞典</label>
+        <label class="chk"><input type="checkbox" id="optRepro"> 生殖醫學詞典</label>
+      </div>
+    </section>
+
+    <section class="panel">
+      <h2><span class="n">3</span>處理選項</h2>
+      <div class="opts">
+        <label class="chk"><input type="checkbox" id="optReseg" checked> 修正切斷的詞（斷句修正）</label>
+        <label class="chk"><input type="checkbox" id="optMerge" checked> 允許合併過短的字幕</label>
+        <label class="chk"><input type="checkbox" id="optSplit"> 切分長字幕，超過 <input class="num" id="optSplitN" type="number" min="10" max="60" value="20"> 字</label>
+        <label class="chk"><input type="checkbox" id="optTiming"> 修正時間軸（重疊、過快、過短）</label>
+        <div class="row">
+          <label for="optMax">每條理想長度</label><input class="num" id="optMax" type="number" min="8" max="40" value="18">
+          <label for="optWrap">折行</label><input class="num" id="optWrap" type="number" min="0" max="40" value="0">
+        </div>
+        <div class="row">
+          <label for="optGain">修改門檻</label><input class="num" id="optGain" type="number" min="1" max="10" step="0.5" value="3">
+          <span class="hint">越大越保守</span>
+        </div>
+        <div class="row">
+          <label for="optEnc">輸出編碼</label>
+          <select id="optEnc"><option value="auto">自動（UTF-8）</option><option value="utf-8-sig">UTF-8 含 BOM</option><option value="big5">Big5</option></select>
+        </div>
+      </div>
+    </section>
+
+    <div class="actions">
+      <button class="btn" id="btnPreview" disabled>預覽修改</button>
+      <button class="btn primary" id="btnRun" disabled>下載修正後字幕</button>
+    </div>
+  </div>
+
+  <section class="panel results">
+    <div class="tabs" role="tablist">
+      <button class="tab" role="tab" id="tabReview" aria-selected="true" aria-controls="paneReview">逐條確認 <span class="count" id="cntItems"></span></button>
+      <button class="tab" role="tab" id="tabReport" aria-selected="false" aria-controls="paneReport">完整報告</button>
+    </div>
+    <div id="paneReview" role="tabpanel" class="results" style="min-height:0">
+      <div class="toolbar">
+        <label for="filter">顯示</label>
+        <select id="filter">
+          <option>全部</option><option>取代</option><option>重新斷句</option><option>合併</option>
+          <option>跨字幕取代</option><option>切分</option><option>時間軸</option><option>只看已略過</option>
+        </select>
+        <button class="btn small" id="allOn">全部採用</button>
+        <button class="btn small" id="allOff">全部略過</button>
+        <button class="btn small" id="rePreview" disabled>重新預覽</button>
+        <span class="spacer"></span>
+        <button class="btn small" id="exportCsv" disabled>匯出清單</button>
+        <button class="btn small" id="importCsv" disabled>匯入決定…</button>
+        <input id="csvFile" type="file" accept=".csv,.txt" hidden>
+      </div>
+      <div class="tablewrap" id="tableWrap">
+        <div class="empty" id="empty">
+          <p><strong>選擇字幕檔後，按「預覽修改」。</strong></p>
+          <p>所有自動修改會列在這裡。取消勾選不要的修改，再下載字幕，取消的修改就不會套用。</p>
+        </div>
+        <table id="table" hidden>
+          <thead><tr><th class="c">採用</th><th>類型</th><th class="c">序號</th><th>時間</th><th>修改前</th><th>修改後</th></tr></thead>
+          <tbody id="tbody"></tbody>
+        </table>
+      </div>
+      <div class="detail" id="detail"><span class="meta">點選一列可看完整內容；按空白鍵切換採用。</span></div>
+      <div class="status" id="reviewStatus"></div>
+    </div>
+    <div id="paneReport" role="tabpanel" hidden>
+      <pre class="report" id="report">（尚未處理）</pre>
+    </div>
+  </section>
+</main>
+
+<dialog id="dlg">
+  <h2 id="dlgTitle"></h2>
+  <p class="hint" id="dlgHint"></p>
+  <textarea id="dlgText" spellcheck="false"></textarea>
+  <div class="row" style="justify-content:flex-end">
+    <button class="btn" id="dlgCancel">關閉</button>
+    <button class="btn primary" id="dlgOk"></button>
+  </div>
+</dialog>
+<div class="busy" id="busy" hidden></div>
+
+<script src="app.js"></script>
+</body>
+</html>

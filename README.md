@@ -21,6 +21,27 @@
 新：「我們明天要去台北」|「看展覽」
 ```
 
+## 網頁版（不用安裝）
+
+**https://itsme-evanwen.github.io/SRT-clean-up/**
+
+用瀏覽器打開就能用（Mac、Windows、Chrome、Safari 皆可），功能和 GUI 相同，包含逐條確認。
+字幕只在你的瀏覽器中處理，不會上傳；第一次開啟要下載約 15MB 的 Python 執行環境，之後會快取。
+
+- 自訂詞典、取代表直接在網頁上編輯，會記在這台電腦的瀏覽器裡；也可以從檔案載入、下載備份。
+- 「找建議詞」「找同音詞」的結果會跳出視窗，整理後一鍵加入詞典或取代表。
+- 網頁版使用 [Pyodide](https://pyodide.org/) 在瀏覽器中執行和命令列相同的 `srt_resegment.py`。
+
+部署方式：`.github/workflows/pages.yml` 會在每次推送到 main 時執行測試、打包 `web/pylib.zip`
+並發布到 GitHub Pages（需在 repo 的 Settings → Pages 把 Source 設成「GitHub Actions」）。
+
+本機測試網頁版：
+
+```bash
+python web/build.py
+cd web && python -m http.server 8000   # 打開 http://localhost:8000
+```
+
 ## 安裝
 
 ```bash
