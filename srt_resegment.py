@@ -62,7 +62,14 @@ NO_LEADING = set("，。！？；：、,.!?;:…～~」』）)】》")
 # 不該出現在字幕結尾的標點（應黏在後一句）
 NO_TRAILING = set("「『（(【《“‘")
 # 不該出現在字幕開頭的語助詞/附著詞（簡體，因為分詞用簡體）
-PARTICLES = set("了吗呢吧啊呀啦喔哦嘛们着著哈耶啰咧嘞")
+PARTICLES = set("了吗呢吧啊呀啦喔哦嘛们着著哈耶啰咧嘞上中里")   # 上中里：方位詞（臨床|上）
+# 句首連接詞：口語字幕沒有標點，這些詞幾乎都是下一句的開頭，不該留在上一條結尾
+CONNECTIVES = {"那", "然后", "所以", "但是", "可是", "不过", "因为", "而且", "其实", "就是", "另外",
+               "接下来", "接着", "首先", "如果", "虽然", "还有", "因此", "于是", "并且",
+               "或是", "当然", "那么就", "再来", "再者"}
+# 可以跟在連接詞後面一起移動的代名詞、指示詞（那|我們、所以|這個）
+CONN_FOLLOW = {"我", "我们", "你", "你们", "他", "他们", "她", "她们", "它", "它们", "这", "这个", "这些",
+               "这边", "这里", "今天", "现在", "大家", "当然", "另外", "就是", "其实", "如果", "所以"}
 # 常接在數字後面的量詞/單位
 MEASURE = set("年月日號号點点分秒歲岁個个元塊块萬万千百億亿次天週周倍度樓楼人位名家")
 # 不適合放在字幕結尾的單字（結構助詞、介詞、連接詞，應跟後面的詞在一起）
@@ -164,6 +171,8 @@ def join_text(a: str, b: str) -> str:
         return b
     if not b:
         return a
+    if len(a) >= 2 and a[-1] == "." and a[-2].isdigit() and b[0].isdigit():
+        return a + b                     # 被切開的小數（34.|3 → 34.3）
     if re.match(r"[A-Za-z0-9]", a[-1]) and re.match(r"[A-Za-z0-9]", b[0]):
         return a + " " + b
     if a[-1] in ",.!?;:" and re.match(r"[A-Za-z0-9]", b[0]):
@@ -709,6 +718,8 @@ class Params:
     punct_bonus: float = 3.0   # 斷在標點後的獎勵
     particle_pen: float = 6.0  # 下一句以語助詞開頭的懲罰
     weak_end_pen: float = 2.5  # 上一句以「的、在、把…」結尾的懲罰
+    conn_end_pen: float = 5.0  # 上一句以連接詞（那、所以、然後…）結尾的懲罰
+    conn_start_bonus: float = 1.5  # 下一句以連接詞開頭的獎勵
     allow_merge: bool = True   # 找不到好斷點時，允許整句合併
     merge_cost: float = 5.0
     # 長字幕切分
@@ -730,6 +741,26 @@ class Resegmenter:
     def __init__(self, seg: Segmenter, p: Params):
         self.seg = seg
         self.p = p
+
+    def trailing_connective(self, left: str) -> int:
+        """
+        left 結尾的連接詞串長度（字數），例如「…主持這個session那我們」→ 3（那我們）。
+        前面必須還有其他內容；沒有的話回傳 0。
+        """
+        tail = left.rstrip()[-10:]
+        toks = [t for t in self.seg.tokens(tail)]
+        best = 0
+        for i in range(len(toks) - 1, max(-1, len(toks) - 4), -1):
+            chain = [to_simplified(t) for t in toks[i:]]
+            if chain[0] in CONNECTIVES and all(t in CONNECTIVES or t in CONN_FOLLOW for t in chain):
+                n = sum(len(t) for t in toks[i:])
+                if n < len(left.rstrip()) and left.rstrip()[:-n].strip():
+                    best = n
+        return best
+
+    def starts_with_connective(self, right: str) -> bool:
+        toks = self.seg.tokens(right[:6])
+        return bool(toks) and to_simplified(toks[0]) in CONNECTIVES and to_simplified(toks[0]) != "那么"
 
     def starts_with_particle(self, right: str) -> bool:
         """right 是否以落單的語助詞開頭（如「了所以」「啊 那」）。"""
@@ -755,11 +786,18 @@ class Resegmenter:
             cost += 20
         if left[-1] in NO_TRAILING:
             cost += 20
+        next_conn = self.starts_with_connective(right)
         ls = to_simplified(left[-2:])
-        if ls and ls[-1] in WEAK_END and (len(ls) < 2 or not self.seg.dt.FREQ.get(ls)):
+        # 下一句以連接詞開頭時，上一句已經結束（是很準確的｜那…、早上給｜那…），不罰
+        if ls and ls[-1] in WEAK_END and (len(ls) < 2 or not self.seg.dt.FREQ.get(ls)) \
+                and not next_conn:
             cost += p.weak_end_pen
         if self.starts_with_particle(right):
             cost += p.particle_pen
+        if self.trailing_connective(left):
+            cost += p.conn_end_pen
+        if next_conn:
+            cost -= p.conn_start_bonus
         # 長度懲罰只針對「比原本更糟」的部分，原本就很長/很短的字幕不因此被改動
         for part, L0 in ((left, orig[0]), (right, orig[1])):
             L = vis_len(part)
@@ -789,7 +827,8 @@ class Resegmenter:
         lm_b = min(best_free - self.seg.best_score(M, E, forbid=x) for x in b_pos)
         if A.text.rstrip()[-1:] == B.text.lstrip()[:1]:
             lm_b = 0.0   # 「對|對」「講|講」這類重複字是口語，不算切斷詞
-        if not (en_broken or lm_b >= p.lm_gate or self.starts_with_particle(B.text.lstrip())):
+        if not (en_broken or lm_b >= p.lm_gate or self.starts_with_particle(B.text.lstrip())
+                or self.trailing_connective(A.text)):
             return None
         orig = (vis_len(A.text.rstrip()), vis_len(B.text.lstrip()))
         base = min(self.cost_at(M, x, b, E, best_free, orig) for x in b_pos)

@@ -332,3 +332,35 @@ def test_rejected_replacement_not_counted(tmp_path):
     rv2 = S.Review({skip})
     S.apply_replacements(cues, rules, rv2)
     assert texts(cues) == ["low mosaism", "high mosaicism"] and rules[0].count == 1
+
+
+# ---- 依文意斷句：連接詞、方位詞、小數 ----
+def test_trailing_connective_moves_to_next():
+    cues, ch, _ = run(srt((1, 3, "黃秘書長一起來主持這個session那我們"), (3, 5, "論壇第一個主題邀請到的是")))
+    assert texts(cues) == ["黃秘書長一起來主持這個session", "那我們論壇第一個主題邀請到的是"]
+
+
+def test_sentence_final_de_kept_before_connective():
+    cues, _, _ = run(srt((1, 3, "他們在那時候是很準確的那"), (3, 5, "他們在所謂的情況")))
+    assert texts(cues) == ["他們在那時候是很準確的", "那他們在所謂的情況"]
+
+
+def test_connective_alone_not_moved_out():
+    cues, ch, _ = run(srt((1, 3, "所以"), (3, 5, "我們今天要討論")))
+    assert ch == [] or texts(cues)[0] != ""
+
+
+def test_adverb_namo_not_treated_as_connective():
+    cues, ch, _ = run(srt((1, 3, "我們知道它背後不是那麼"), (3, 5, "簡單的變化")))
+    assert texts(cues)[0].endswith("那麼")
+
+
+def test_localizer_moves_back():
+    cues, _, _ = run(srt((1, 3, "finding在臨床"), (3, 5, "上我們帶來的困境")))
+    assert texts(cues) == ["finding在臨床上", "我們帶來的困境"]
+
+
+def test_broken_decimal_rejoined():
+    cues, _, _ = run("1\n00:00:01,000 --> 00:00:03,000\n上面Q22.1到34.\n\n"
+                     "2\n00:00:03,000 --> 00:00:05,000\n3有一個duplication\n")
+    assert texts(cues) == ["上面Q22.1到34.3", "有一個duplication"]
